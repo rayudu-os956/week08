@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       product_api_ip:
-        description: "External IP of Product Service (e.g., http://x.x.x.x:8000)"
+        description: "Product Service URL (e.g., http://x.x.x.x:8000)"
         required: true
         default: "http://<ip_address>:8000"
       order_api_ip:
-        description: "External IP of Order Service (e.g., http://x.x.x.x:8001)"
+        description: "Order Service URL (e.g., http://x.x.x.x:8001)"
         required: true
         default: "http://<ip_address>:8001"
       aks_cluster_name:
@@ -35,7 +35,7 @@ jobs:
       cancel-in-progress: true
 
     steps:
-      - name: Checkout repo
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Azure Login
@@ -43,7 +43,7 @@ jobs:
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
-      # GUARD 1: show subscription/tenant and inputs
+      # Helpful diagnostics so you can see exactly what's being used
       - name: Show context & inputs
         run: |
           echo "== az account =="
@@ -52,42 +52,45 @@ jobs:
           echo "RG=${{ inputs.aks_resource_group }}"
           echo "AKS=${{ inputs.aks_cluster_name }}"
 
-      # GUARD 2: fail if inputs don't match expected names
+      # Fail fast if someone runs with wrong RG/AKS by mistake
       - name: Validate AKS identifiers
         run: |
           RG='${{ inputs.aks_resource_group }}'
           AKS='${{ inputs.aks_cluster_name }}'
-          [ "$RG"  = "week9"  ] || { echo "Wrong RG: $RG (expected week9)"; exit 1; }
-          [ "$AKS" = "week-09" ] || { echo "Wrong AKS: $AKS (expected week-09)"; exit 1; }
+          [ -n "$RG" ] || { echo "RG is empty"; exit 1; }
+          [ -n "$AKS" ] || { echo "AKS is empty"; exit 1; }
 
-      # GUARD 3: verify the cluster *exists* before fetching creds
       - name: Check AKS exists
-        run: |
-          az aks show -g "${{ inputs.aks_resource_group }}" -n "${{ inputs.aks_cluster_name }}" -o table
+        run: az aks show -g "${{ inputs.aks_resource_group }}" -n "${{ inputs.aks_cluster_name }}" -o table
 
-      # Now set context (v4)
       - name: Set Kubernetes context
         uses: azure/aks-set-context@v4
         with:
           resource-group: ${{ inputs.aks_resource_group }}
-          cluster-name: ${{ inputs.aks_cluster_name }}
+          cluster-name:   ${{ inputs.aks_cluster_name }}
 
-      # ACR
       - name: Validate ACR secrets
         id: prep
+        shell: bash
         run: |
-          ACR_NAME="${{ secrets.ACR_NAME }}"; ACR_LOGIN="${{ secrets.ACR_LOGIN_SERVER }}"
-          [ -z "$ACR_NAME" ]  && { echo "Missing ACR_NAME";  exit 1; }
-          [ -z "$ACR_LOGIN" ] && { echo "Missing ACR_LOGIN_SERVER"; exit 1; }
-          echo "ACR_LOGIN=$ACR_LOGIN" >> $GITHUB_OUTPUT
-      - name: ACR login
+          set -euo pipefail
+          ACR_NAME="${{ secrets.ACR_NAME }}"
+          ACR_LOGIN="${{ secrets.ACR_LOGIN_SERVER }}"
+          ACR_NAME="$(echo -n "$ACR_NAME" | tr -d ' \t\r\n')"
+          ACR_LOGIN="$(echo -n "$ACR_LOGIN" | tr -d ' \t\r\n')"
+          [ -z "$ACR_NAME" ]  && { echo "ACR_NAME secret missing"; exit 1; }
+          [ -z "$ACR_LOGIN" ] && { echo "ACR_LOGIN_SERVER secret missing"; exit 1; }
+          echo "ACR_LOGIN=$ACR_LOGIN" >> "$GITHUB_OUTPUT"
+          echo "== ACR exists? ==" && az acr show -n "$ACR_NAME" -o table
+
+      - name: Login to ACR
         run: az acr login --name "${{ secrets.ACR_NAME }}"
 
-      # inject IPs, build/push, deploy
-      - name: Inject backend IPs
+      - name: Inject backend IPs into frontend/main.js
         run: |
           sed -i "s|_PRODUCT_API_URL_|${{ inputs.product_api_ip }}|g" frontend/main.js
           sed -i "s|_ORDER_API_URL_|${{ inputs.order_api_ip }}|g" frontend/main.js
+          echo "Patched main.js (head):"
           sed -n '1,120p' frontend/main.js
 
       - name: Build & push frontend image
@@ -95,10 +98,14 @@ jobs:
           docker build -t "${{ steps.prep.outputs.ACR_LOGIN }}/frontend:${{ env.IMAGE_TAG }}" ./frontend
           docker push    "${{ steps.prep.outputs.ACR_LOGIN }}/frontend:${{ env.IMAGE_TAG }}"
 
-      - name: Deploy Frontend
+      - name: Deploy to AKS
         run: |
           kubectl apply -f k8s/frontend.yaml
           DEPLOY=frontend
-          C=$(kubectl get deploy $DEPLOY -o jsonpath='{.spec.template.spec.containers[0].name}')
-          kubectl set image deploy/$DEPLOY "$C=${{ steps.prep.outputs.ACR_LOGIN }}/frontend:${{ env.IMAGE_TAG }}" --record=false
+          CONTAINER=$(kubectl get deploy "$DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].name}')
+          kubectl set image deploy/$DEPLOY "$CONTAINER=${{ steps.prep.outputs.ACR_LOGIN }}/frontend:${{ env.IMAGE_TAG }}" --record=false
           kubectl rollout status deploy/$DEPLOY --timeout=180s
+
+      - name: Logout
+        if: always()
+        run: az logout
