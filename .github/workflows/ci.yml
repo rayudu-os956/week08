@@ -2,12 +2,12 @@ name: CI
 
 on:
   pull_request:
-    branches: [development]
+    branches: [development]      # tests run on PRs targeting development
   push:
-    branches: [main]
+    branches: [main]             # build and push images on merge to main
 
 permissions:
-  contents: read
+  contents: read                 # minimal permissions for this workflow
 
 jobs:
   backend-tests:
@@ -47,7 +47,7 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Install Python deps
+      - name: Install dependencies
         run: |
           pip install --upgrade pip pytest httpx
           pip install -r backend/product_service/requirements.txt
@@ -91,13 +91,17 @@ jobs:
 
       - name: Validate ACR secrets
         run: |
-          [ -z "${{ secrets.ACR_NAME }}" ] && { echo "ACR_NAME missing"; exit 1; }
-          [ -z "${{ secrets.ACR_LOGIN_SERVER }}" ] && { echo "ACR_LOGIN_SERVER missing"; exit 1; }
+          if [ -z "${{ secrets.ACR_NAME }}" ]; then
+            echo "ACR_NAME missing" && exit 1
+          fi
+          if [ -z "${{ secrets.ACR_LOGIN_SERVER }}" ]; then
+            echo "ACR_LOGIN_SERVER missing" && exit 1
+          fi
 
-      - name: ACR login (use registry NAME)
+      - name: Login to ACR
         run: az acr login --name ${{ secrets.ACR_NAME }}
 
-      - name: Build & push images
+      - name: Build & push backend images
         run: |
           docker build -t "$REG/product_service:$TAG" backend/product_service
           docker push "$REG/product_service:$TAG"
